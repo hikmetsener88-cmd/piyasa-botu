@@ -1,14 +1,11 @@
 import os
-import time
-import ccxt
 import requests
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-exchange = ccxt.kraken({
-    "enableRateLimit": True,
-})
+# Hariç tutmak istemiyorsanız boş küme yapabilirsiniz: set()
+HARIC_TUTULANLAR = {"BTCUSDT.P", "ETHUSDT.P", "BNBUSDT.P"}
 
 
 def telegram_gonder(mesaj: str) -> None:
@@ -18,70 +15,68 @@ def telegram_gonder(mesaj: str) -> None:
         "text": mesaj,
         "parse_mode": "Markdown",
     }
-    requests.post(url, json=payload, timeout=15).raise_for_status()
+    response = requests.post(url, json=payload, timeout=15)
+    response.raise_for_status()
 
 
-def hisse_sembollerini_bul() -> list[str]:
-    markets = exchange.load_markets()
-    semboller = []
+def tradingview_binance_futures_tara() -> None:
+    url = "https://scanner.tradingview.com/crypto/scan"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Content-Type": "application/json",
+    }
 
-    for symbol, market in markets.items():
-        if not market.get("active", True):
+    # Binance borsasındaki USDT sürekli vadeli (.P) kontratları 15dk değişime göre sırala
+    payload = {
+        "filter": [
+            {"left": "exchange", "operation": "equal", "right": "BINANCE"},
+            {"left": "name", "operation": "match", "right": "USDT.P$"},
+            {"left": "change|15", "operation": "nempty"},
+        ],
+        "options": {"lang": "en"},
+        "symbols": {"query": {"types": []}, "tickers": []},
+        "columns": [
+            "name",
+            "close",
+            "change|15",
+            "volume|15",
+        ],
+        "sort": {"sortBy": "change|15", "sortOrder": "desc"},
+        "range": [0, 30],
+    }
+
+    response = requests.post(url, json=payload, headers=headers, timeout=20)
+    response.raise_for_status()
+    veriler = response.json().get("data", [])
+
+    ilk_10 = []
+    for satir in veriler:
+        d = satir.get("d", [])
+        if len(d) < 4:
             continue
-        base = (market.get("base") or "").upper()
-        quote = (market.get("quote") or "").upper()
-        # Kraken tokenleştirilmiş hisseleri (xStocks) genellikle 'X' ile biter
-        if base.endswith("X") and len(base) >= 3 and quote in {"USD", "USDT"}:
-            semboller.append(symbol)
+        sembol, fiyat, degisim_15dk, hacim_15dk = d[0], d[1], d[2], d[3]
+        if sembol in HARIC_TUTULANLAR or degisim_15dk is None:
+            continue
+        ilk_10.append((sembol, fiyat, degisim_15dk, hacim_15dk))
+        if len(ilk_10) == 10:
+            break
 
-    return semboller
-
-
-def son_15dk_degisim_yuzdesi(symbol: str) -> float | None:
-    # Son 2 adet 15 dakikalık mumu alır: [-2] önceki kapanış, [-1] son mum
-    ohlcv = exchange.fetch_ohlcv(symbol, timeframe="15m", limit=2)
-    if not ohlcv or len(ohlcv) < 2:
-        return None
-
-    onceki_kapanis = ohlcv[-2][4]
-    son_fiyat = ohlcv[-1][4]
-
-    if not onceki_kapanis or onceki_kapanis == 0 or son_fiyat is None:
-        return None
-
-    return ((son_fiyat - onceki_kapanis) / onceki_kapanis) * 100.0
-
-
-def en_cok_yukselenleri_tara() -> None:
-    semboller = hisse_sembollerini_bul()
-    sonuclar = []
-
-    for symbol in semboller:
-        try:
-            degisim = son_15dk_degisim_yuzdesi(symbol)
-            if degisim is not None:
-                sonuclar.append((symbol, degisim))
-            time.sleep(0.25)
-        except Exception as e:
-            print(f"{symbol} atlandı: {e}")
-
-    # Yüzdelik değişime göre büyükten küçüğe sırala ve ilk 5'i al
-    sonuclar.sort(key=lambda x: x[1], reverse=True)
-    ilk_5 = sonuclar[:5]
-
-    if not ilk_5:
-        print("Karşılaştırılabilir hisse/xStock verisi bulunamadı.")
+    if not ilk_10:
+        print("TradingView'den uygun Binance Futures verisi dönmedi.")
         return
 
-    satirlar = ["📈 *Kraken — Son 15 Dakikada En Çok Yükselen 5 Hisse (xStocks)*\n"]
-    for sira, (symbol, degisim) in enumerate(ilk_5, start=1):
+    mesaj_satirlari = ["📈 *TradingView — Binance Futures (Son 15dk En Çok Yükselen 10)*\n"]
+    for sira, (sembol, fiyat, degisim, _) in enumerate(ilk_10, start=1):
+        temiz_isim = sembol.replace(".P", "")
         isaret = "+" if degisim > 0 else ""
-        satirlar.append(f"{sira}. *{symbol}* → `{isaret}{degisim:.2f}%`")
+        mesaj_satirlari.append(
+            f"{sira}. *{temiz_isim}* → `{isaret}{degisim:.2f}%` (`${fiyat}`)"
+        )
 
-    mesaj = "\n".join(satirlar)
+    mesaj = "\n".join(mesaj_satirlari)
     print(mesaj)
     telegram_gonder(mesaj)
 
 
 if __name__ == "__main__":
-    en_cok_yukselenleri_tara()
+    tradingview_binance_futures_tara()
